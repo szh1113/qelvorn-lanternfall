@@ -1,12 +1,18 @@
-// Owns the deterministic duel model and its turn transitions.
-// Event frames are detached views for playback; this module never touches the DOM.
-import { CARD_BY_ID, CARD_POOL, LANES, SUITS } from './data.js';
-import { seededRng, shuffle } from './rng.js';
+// engine.js — the rules of Qelvorn Lanternfall, with no DOM in sight.
+// A game is a plain object; every action mutates it and returns a list
+// of events ({kind, text, side, lane, amount}) the UI animates and logs.
+// The clash is a generator so the UI can render between strikes.
+
+import { LANES, SUITS, deckDesigns, designById } from './data.js';
+import { makeRng, shuffle } from './rng.js';
 
 export const HAND_LIMIT = 7;
 export const LANE_LIMIT = 3;
 export const SPARK_LIMIT = 3;
 export const LAST_ROUND = 10;
+export const START_LIFE = 24;
+
+let uidCounter = 1;
 
 export function otherSide(side) {
   return side === 'keeper' ? 'warden' : 'keeper';
@@ -16,316 +22,322 @@ export function sideName(side) {
   return side === 'keeper' ? 'Keeper' : 'Warden';
 }
 
-export function roundLight(round) {
-  return Math.min(8, 2 + round);
+export function lightForRound(round) {
+  return Math.min(2 + round, 8);
 }
 
 export function firstStriker(round) {
   return round % 2 === 1 ? 'keeper' : 'warden';
 }
 
-export function designOf(card) {
-  return CARD_BY_ID[card.id];
-}
-
-export function affinityBonus(card, lane) {
-  return LANES[lane]?.suit === designOf(card).suit ? 1 : 0;
-}
-
-export function effectivePower(card, lane) {
-  return Math.max(0, (card.power ?? designOf(card).power) + affinityBonus(card, lane));
-}
-
-export function snapshot(game) {
-  const { random, ...visible } = game;
-  return structuredClone(visible);
-}
-
-function record(game, events, text, kind = 'note', details = {}) {
-  if (text) game.log.push({ round: game.round, text });
-  if (game.log.length > 40) game.log.shift();
-  if (events) events.push({ kind, text, ...details, frame: snapshot(game) });
-}
-
-function makeSide(game, side) {
-  const deck = CARD_POOL.map(function stampCard(design) {
-    return { id: design.id, uid: `${side}-${design.id}` };
-  });
+function stamp(design) {
+  uidCounter += 1;
   return {
-    life: 24,
-    deck: shuffle(deck, game.random),
-    discard: [],
+    uid: uidCounter,
+    id: design.id,
+    name: design.name,
+    suit: design.suit,
+    cost: design.cost,
+    power: design.power,
+    health: design.health,
+    maxHealth: design.health,
+    ability: design.ability,
+    bonusPower: 0,
+  };
+}
+
+export function makeUnit(designId) {
+  return stamp(designById(designId));
+}
+
+function makeSide(rng) {
+  return {
+    life: START_LIFE,
+    deck: shuffle(rng, deckDesigns()).map(stamp),
     hand: [],
+    discard: [],
     lanes: [[], [], []],
     light: 0,
     spark: 0,
-    carried: 0,
-    plays: 0,
-    suitPlays: {},
+    playedCount: 0,
+    suitsPlayed: {},
+    resonancesUsed: {},
   };
 }
 
-function igniteTurn(game, side) {
-  const actor = game[side];
-  actor.carried = actor.spark;
-  actor.spark = 0;
-  actor.light = roundLight(game.round) + actor.carried;
-  actor.plays = 0;
-  actor.suitPlays = {};
+function note(game, events, kind, text, extra) {
+  const event = Object.assign({ kind, text, round: game.round }, extra || {});
+  events.push(event);
+  game.log.unshift(event);
+  if (game.log.length > 40) game.log.length = 40;
+  return event;
 }
 
-function bankLight(actor) {
-  actor.spark = Math.min(SPARK_LIMIT, actor.light);
-  actor.light = 0;
-}
-
-export function createGame(seed = 'qelvorn', relic = 'emberwick') {
+export function createGame(seed, relic) {
+  uidCounter = 1;
+  const rng = makeRng(seed || 'qelvorn');
   const game = {
-    random: seededRng(seed),
-    relic,
+    seed: String(seed || 'qelvorn'),
+    rng,
+    relic: relic || 'emberwick',
     round: 1,
-    phase: 'keeper',
+    phase: 'play',
     result: null,
+    keeper: makeSide(rng),
+    warden: makeSide(rng),
     log: [],
-    banner: '',
-    stats: { cards: 0, biggest: 0, resonances: 0 },
+    stats: { cardsPlayed: 0, biggestHit: 0, resonances: 0 },
+    intentOverride: null,
   };
-  game.keeper = makeSide(game, 'keeper');
-  game.warden = makeSide(game, 'warden');
-  if (relic === 'emberwick') game.keeper.life += 3;
-  if (relic === 'tideglass') game.keeper.spark = 1;
+  if (game.relic === 'emberwick') game.keeper.life += 3;
+  if (game.relic === 'tideglass') game.keeper.spark = 1;
   for (let i = 0; i < 5; i += 1) {
-    drawCard(game, 'keeper', null, true);
-    drawCard(game, 'warden', null, true);
+    drawCard(game, 'keeper');
+    drawCard(game, 'warden');
   }
-  if (relic === 'tideglass') drawCard(game, 'keeper', null, true);
-  igniteTurn(game, 'keeper');
-  record(game, null, 'The shrine wakes. The Keeper strikes first this round.');
+  if (game.relic === 'tideglass') drawCard(game, 'keeper');
+  beginTurn(game, 'keeper');
+  const events = [];
+  note(game, events, 'note', 'Round 1: Keeper strikes first in the clash.');
   return game;
 }
 
-export function drawCard(game, side, events = null, quiet = false) {
+export function drawCard(game, side, events) {
   const actor = game[side];
-  if (!actor.deck.length && actor.discard.length) {
-    actor.deck = shuffle(actor.discard, game.random);
+  if (actor.deck.length === 0 && actor.discard.length > 0) {
+    actor.deck = shuffle(game.rng, actor.discard);
     actor.discard = [];
-    record(game, events, `${sideName(side)} reshuffles the discard.`);
+    if (events) note(game, events, 'note', `${sideName(side)} reshuffles the discard into a deck.`);
   }
   const card = actor.deck.pop();
-  if (!card) {
-    record(game, events, `${sideName(side)} has no cards to draw.`);
-    return null;
-  }
+  if (!card) return null;
   if (actor.hand.length >= HAND_LIMIT) {
     actor.discard.push(card);
-    record(game, events, side === 'keeper'
-      ? `Hand full: ${designOf(card).name} burns to discard.`
-      : 'Warden hand full: a draw burns to discard.', 'burn', { side });
+    if (events) note(game, events, 'note', `${sideName(side)}'s hand is full; ${card.name} burns to discard.`);
     return null;
   }
   actor.hand.push(card);
-  if (!quiet) record(game, events, `${sideName(side)} draws a card.`, 'draw', { side });
   return card;
 }
 
-export function makeUnit(card, side, relic, kindled = false) {
-  const design = designOf(card);
-  const guardBonus = side === 'keeper' && relic === 'thornseal' && design.ability === 'Guard' ? 2 : 0;
-  const health = design.health + guardBonus;
-  return {
-    id: card.id,
-    uid: card.uid,
-    power: design.power + (kindled && design.ability === 'Kindled' ? 2 : 0),
-    health,
-    maxHealth: health,
-  };
+function beginTurn(game, side) {
+  const actor = game[side];
+  actor.light = lightForRound(game.round) + actor.spark;
+  actor.spark = 0;
+  actor.playedCount = 0;
+  actor.suitsPlayed = {};
+  actor.resonancesUsed = {};
+}
+
+function bankLight(game, side) {
+  const actor = game[side];
+  actor.spark = Math.min(actor.light, SPARK_LIMIT);
+  actor.light = 0;
+  return actor.spark;
+}
+
+export function affinityBonus(unit, lane) {
+  return LANES[lane].suit === unit.suit ? 1 : 0;
+}
+
+export function effectivePower(unit, lane) {
+  return Math.max(0, unit.power + unit.bonusPower + affinityBonus(unit, lane));
 }
 
 export function frontDefender(units) {
-  return units.find(function findGuard(unit) {
-    return unit.health > 0 && designOf(unit).ability === 'Guard';
-  }) ?? units.find(function findLiving(unit) {
-    return unit.health > 0;
+  return units.find((unit) => unit.health > 0 && unit.ability === 'Guard')
+    || units.find((unit) => unit.health > 0)
+    || null;
+}
+
+function strongestUnit(game, side) {
+  let best = null;
+  game[side].lanes.forEach((units, lane) => {
+    units.forEach((unit) => {
+      if (unit.health > 0 && (!best || effectivePower(unit, lane) > effectivePower(best.unit, best.lane))) {
+        best = { unit, lane };
+      }
+    });
   });
+  return best;
 }
 
-export function strongestEnemy(game, side) {
-  const enemy = otherSide(side);
-  let strongest = null;
-  for (const [lane, units] of game[enemy].lanes.entries()) {
-    for (const unit of units) {
-      if (unit.health <= 0) continue;
-      const power = effectivePower(unit, lane);
-      if (!strongest || power > strongest.power) strongest = { unit, lane, power };
-    }
-  }
-  return strongest;
-}
-
-export function checkEnd(game, afterFinalClash = false) {
+export function checkEnd(game, afterFinalClash) {
   if (game.result) return game.result;
-  const keeper = game.keeper.life;
-  const warden = game.warden.life;
-  if (keeper <= 0) game.result = { won: false, reason: 'life' };
-  else if (warden <= 0) game.result = { won: true, reason: 'life' };
+  if (game.warden.life <= 0 && game.keeper.life > 0) game.result = 'victory';
+  else if (game.keeper.life <= 0) game.result = 'defeat';
   else if (afterFinalClash && game.round >= LAST_ROUND) {
-    game.result = { won: keeper > warden, reason: keeper === warden ? 'tie' : 'limit' };
+    game.result = game.keeper.life > game.warden.life ? 'victory' : 'defeat';
   }
   if (game.result) game.phase = 'over';
   return game.result;
 }
 
-function healLife(game, side, amount, events, label) {
-  game[side].life += amount;
-  record(game, events, `${label}: ${sideName(side)} heals ${amount} Life.`, 'heal', { side, amount });
-  checkEnd(game);
-}
-
-function hitLife(game, side, amount, events, text) {
+function hitLife(game, events, side, amount, text) {
   game[side].life -= amount;
-  record(game, events, text, 'life', { side, amount });
-  checkEnd(game);
+  note(game, events, 'hurt', text, { side, amount });
+  checkEnd(game, false);
 }
 
-function strike(game, side, lane, unit, events) {
-  const enemy = otherSide(side);
-  const target = frontDefender(game[enemy].lanes[lane]);
-  const name = designOf(unit).name;
+function healLife(game, events, side, amount, label) {
+  game[side].life += amount;
+  note(game, events, 'heal', `${label} heals ${sideName(side)} for ${amount} Life.`, { side, amount });
+}
+
+// One unit strikes in its lane: the front defender (Guard first), or
+// the opposing Life total when the lane opposite stands empty.
+export function strike(game, events, side, lane, unit) {
+  if (unit.health <= 0 || game.result) return;
+  const foe = otherSide(side);
   const damage = effectivePower(unit, lane);
-  if (game.phase === 'clash' && side === 'keeper') {
-    game.stats.biggest = Math.max(game.stats.biggest, damage);
-  }
-  if (damage === 0) {
-    record(game, events, `${name} strikes for 0.`, 'miss', { side, lane, uid: unit.uid });
+  if (damage > game.stats.biggestHit && side === 'keeper') game.stats.biggestHit = damage;
+  const defender = frontDefender(game[foe].lanes[lane]);
+  if (!defender) {
+    hitLife(game, events, foe, damage,
+      `${unit.name} strikes ${sideName(foe)} Life for ${damage} in ${LANES[lane].name}.`);
+    events[events.length - 1].lane = lane;
     return;
   }
-  if (!target) {
-    hitLife(game, enemy, damage, events, `${name} strikes ${sideName(enemy)} Life for ${damage}.`);
-    return;
-  }
-  const overflow = Math.max(0, damage - target.health);
-  target.health -= damage;
-  const details = { side: enemy, lane, uid: target.uid, amount: damage };
-  record(game, events, `${name} hits ${designOf(target).name} for ${damage}.`, 'hit', details);
-  if (target.health > 0) return;
-  const laneUnits = game[enemy].lanes[lane];
-  laneUnits.splice(laneUnits.indexOf(target), 1);
-  game[enemy].discard.push({ id: target.id, uid: target.uid });
-  record(game, events, `${designOf(target).name} falls.`, 'death', details);
-  if (overflow && designOf(unit).ability === 'Pierce') {
-    hitLife(game, enemy, overflow, events, `${name} pierces for ${overflow} Life.`);
-  }
-}
-
-export function resonance(game, side, suit, events) {
-  if (game[side].suitPlays[suit] !== 2 || game.result) return false;
-  if (side === 'keeper') game.stats.resonances += 1;
-  const info = SUITS[suit];
-  game.banner = `${info.icon} ${sideName(side)} · ${info.name} resonance: ${info.resonance}`;
-  record(game, events, game.banner, 'resonance', { side, suit });
-  if (suit === 'ember') {
-    hitLife(game, otherSide(side), 1, events, `${sideName(side)}'s Ember resonance scorches 1 Life.`);
-  } else if (suit === 'tide') {
-    drawCard(game, side, events);
-  } else if (suit === 'thorn') {
-    healLife(game, side, 2, events, 'Thorn resonance');
-  } else if (suit === 'star') {
-    game[side].light += 1;
-  }
-  return true;
-}
-
-function applyOnPlay(game, side, lane, unit, events) {
-  const design = designOf(unit);
-  if (design.ability === 'Surge') {
-    strike(game, side, lane, unit, events);
-  } else if (design.ability === 'Mend') {
-    healLife(game, side, 2, events, design.name);
-  } else if (design.ability === 'Echo') {
-    drawCard(game, side, events);
-  } else if (design.ability === 'Hex') {
-    const strongest = strongestEnemy(game, side);
-    if (strongest) {
-      strongest.unit.power -= 2;
-      record(game, events, `${design.name} hexes ${designOf(strongest.unit).name}: −2 Power.`, 'hex', {
-        side: otherSide(side), lane: strongest.lane, uid: strongest.unit.uid,
-      });
-    } else {
-      record(game, events, `${design.name} finds no enemy to hex.`);
+  defender.health -= damage;
+  note(game, events, 'hit',
+    `${unit.name} hits ${defender.name} for ${damage} in ${LANES[lane].name}.`,
+    { side: foe, lane, amount: damage, uid: defender.uid });
+  if (defender.health <= 0) {
+    game[foe].lanes[lane] = game[foe].lanes[lane].filter((u) => u.uid !== defender.uid);
+    game[foe].discard.push(defender);
+    note(game, events, 'death', `${defender.name} falls in ${LANES[lane].name}.`,
+      { side: foe, lane, uid: defender.uid });
+    const excess = damage + defender.health;
+    if (unit.ability === 'Pierce' && excess > 0 && !game.result) {
+      hitLife(game, events, foe, excess,
+        `${unit.name} pierces through for ${excess} Life damage.`);
+      events[events.length - 1].lane = lane;
     }
   }
+}
+
+function triggerResonance(game, events, side, suit) {
+  const actor = game[side];
+  const foe = otherSide(side);
+  if (side === 'keeper') game.stats.resonances += 1;
+  const label = `${SUITS[suit].glyph} ${sideName(side)} · ${SUITS[suit].name} resonance`;
+  if (suit === 'ember') {
+    hitLife(game, events, foe, 1, `${label}: burn 1 Life.`);
+  } else if (suit === 'tide') {
+    drawCard(game, side, events);
+    note(game, events, 'resonance', `${label}: draw a card.`, { side });
+  } else if (suit === 'thorn') {
+    healLife(game, events, side, 2, label);
+  } else {
+    actor.light += 1;
+    note(game, events, 'resonance', `${label}: +1 Light.`, { side });
+  }
+}
+
+function applyOnPlay(game, events, side, lane, unit) {
+  const actor = game[side];
+  if (unit.ability === 'Mend') healLife(game, events, side, 2, unit.name);
+  if (unit.ability === 'Echo') {
+    drawCard(game, side, events);
+    note(game, events, 'note', `${unit.name} echoes: ${sideName(side)} draws a card.`, { side });
+  }
+  if (unit.ability === 'Hex') {
+    const target = strongestUnit(game, otherSide(side));
+    if (target) {
+      target.unit.bonusPower -= 2;
+      note(game, events, 'hex',
+        `${unit.name} hexes ${target.unit.name}: -2 Power.`,
+        { side: otherSide(side), lane: target.lane, uid: target.unit.uid });
+    }
+  }
+  if (unit.ability === 'Surge' && !game.result) strike(game, events, side, lane, unit);
+  void actor;
 }
 
 export function canPlay(game, side, uid, lane) {
-  if (!game[side] || game.result || game.phase !== side) return 'Wait for your turn.';
-  if (!Number.isInteger(lane) || !LANES[lane]) return 'Choose a lane.';
   const actor = game[side];
-  const card = actor.hand.find(function matchCard(item) { return item.uid === uid; });
-  if (!card) return 'Choose a card from your hand.';
-  if (designOf(card).cost > actor.light) return 'Not enough Lanternlight for that card.';
-  if (actor.lanes[lane].length >= LANE_LIMIT) return `${LANES[lane].name} is full on your side.`;
-  return '';
+  const card = actor.hand.find((item) => item.uid === uid);
+  if (!card) return 'That card is not in hand.';
+  if (actor.light < card.cost) return `Needs ${card.cost} Light; only ${actor.light} lit.`;
+  if (actor.lanes[lane].length >= LANE_LIMIT) return `${LANES[lane].name} already holds ${LANE_LIMIT} cards.`;
+  return null;
 }
 
 export function playCard(game, side, uid, lane) {
-  const error = canPlay(game, side, uid, lane);
-  if (error) return { ok: false, error, events: [] };
   const events = [];
+  const problem = canPlay(game, side, uid, lane);
+  if (problem) {
+    note(game, events, 'denied', problem, { side });
+    return events;
+  }
   const actor = game[side];
-  const index = actor.hand.findIndex(function matchCard(card) { return card.uid === uid; });
-  const [card] = actor.hand.splice(index, 1);
-  const design = designOf(card);
-  const kindled = actor.plays > 0 && design.ability === 'Kindled';
-  const unit = makeUnit(card, side, game.relic, kindled);
-  actor.light -= design.cost;
+  const index = actor.hand.findIndex((item) => item.uid === uid);
+  const unit = actor.hand.splice(index, 1)[0];
+  actor.light -= unit.cost;
+  if (unit.ability === 'Kindled' && actor.playedCount > 0) unit.bonusPower += 2;
+  if (side === 'keeper' && game.relic === 'thornseal' && unit.ability === 'Guard') {
+    unit.health += 2;
+    unit.maxHealth += 2;
+  }
   actor.lanes[lane].push(unit);
-  actor.plays += 1;
-  actor.suitPlays[design.suit] = (actor.suitPlays[design.suit] ?? 0) + 1;
-  if (side === 'keeper') game.stats.cards += 1;
-  record(game, events, `${sideName(side)} plays ${design.name} in ${LANES[lane].name}${kindled ? ' (+2⚔)' : ''}.`, 'play', {
-    side, lane, uid,
-  });
-  applyOnPlay(game, side, lane, unit, events);
-  if (actor.suitPlays[design.suit] === 2) resonance(game, side, design.suit, events);
-  checkEnd(game);
-  return { ok: true, events };
-}
-
-export function beginWardenTurn(game) {
-  if (game.phase !== 'keeper' || game.result) return [];
-  const events = [];
-  bankLight(game.keeper);
-  igniteTurn(game, 'warden');
-  game.phase = 'warden';
-  record(game, events, `Warden lights ${game.warden.light} lanterns. Keeper banks ${game.keeper.spark} Spark.`, 'phase');
+  actor.playedCount += 1;
+  if (side === 'keeper') game.stats.cardsPlayed += 1;
+  note(game, events, 'play',
+    `${sideName(side)} plays ${unit.name} in ${LANES[lane].name}.`,
+    { side, lane, uid: unit.uid });
+  applyOnPlay(game, events, side, lane, unit);
+  const seen = (actor.suitsPlayed[unit.suit] || 0) + 1;
+  actor.suitsPlayed[unit.suit] = seen;
+  if (seen >= 2 && !actor.resonancesUsed[unit.suit] && !game.result) {
+    actor.resonancesUsed[unit.suit] = true;
+    triggerResonance(game, events, side, unit.suit);
+  }
   return events;
 }
 
-export function resolveClash(game) {
-  if (game.phase !== 'warden' || game.result) return [];
+export function endKeeperTurn(game) {
   const events = [];
-  bankLight(game.warden);
+  const banked = bankLight(game, 'keeper');
+  if (banked > 0) note(game, events, 'note', `Keeper banks ${banked} Spark for next round.`);
+  game.phase = 'warden';
+  beginTurn(game, 'warden');
+  return events;
+}
+
+// The clash: lanes left to right, first striker's side first in each
+// lane (alternating by round), units in the order they were played.
+export function* clashSteps(game) {
   game.phase = 'clash';
-  const first = firstStriker(game.round);
-  const order = [first, otherSide(first)];
-  record(game, events, `Clash begins. ${sideName(first)} strikes first.`, 'phase');
-  for (const [lane, info] of LANES.entries()) {
-    if (game.result) break;
-    if (!game.keeper.lanes[lane].length && !game.warden.lanes[lane].length) continue;
-    record(game, events, `${info.name} clashes.`, 'lane', { lane });
+  const banked = bankLight(game, 'warden');
+  const opening = [];
+  if (banked > 0) note(game, opening, 'note', `Warden banks ${banked} Spark.`);
+  note(game, opening, 'clash',
+    `Clash of round ${game.round}: ${sideName(firstStriker(game.round))} strikes first.`);
+  yield opening;
+  const order = [firstStriker(game.round), otherSide(firstStriker(game.round))];
+  for (let lane = 0; lane < 3 && !game.result; lane += 1) {
     for (const side of order) {
-      for (const unit of [...game[side].lanes[lane]]) {
+      const strikers = game[side].lanes[lane].slice();
+      for (const unit of strikers) {
         if (game.result) break;
-        if (unit.health > 0) strike(game, side, lane, unit, events);
+        if (unit.health <= 0) continue;
+        if (!game[side].lanes[lane].includes(unit)) continue;
+        const events = [];
+        strike(game, events, side, lane, unit);
+        yield events;
       }
     }
   }
-  if (game.result || checkEnd(game, true)) return events;
-  drawCard(game, 'keeper', events);
-  drawCard(game, 'warden', events);
-  game.round += 1;
-  igniteTurn(game, 'keeper');
-  game.phase = 'keeper';
-  record(game, events, `Round ${game.round}: ${sideName(firstStriker(game.round))} strikes first.`, 'round');
-  return events;
+  const closing = [];
+  checkEnd(game, true);
+  if (!game.result) {
+    drawCard(game, 'keeper', closing);
+    drawCard(game, 'warden', closing);
+    game.round += 1;
+    game.phase = 'play';
+    beginTurn(game, 'keeper');
+    note(game, closing, 'note',
+      `Round ${game.round}: ${sideName(firstStriker(game.round))} strikes first. Light ${lightForRound(game.round)}.`);
+  }
+  yield closing;
 }

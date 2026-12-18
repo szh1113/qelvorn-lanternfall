@@ -1,33 +1,39 @@
-// Hashes a text seed and supplies reproducible random numbers and deck orders.
-// Shuffle returns a copy so the printed card pool is never modified.
-export function hashSeed(seed) {
-  const text = String(seed);
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i += 1) {
-    hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+// rng.js — seeded randomness for Qelvorn Lanternfall.
+// A string seed is hashed (FNV-1a) into a mulberry32 generator, so the
+// same ?seed= always shuffles the same decks and a duel can be replayed.
+
+export function hashSeed(text) {
+  let hash = 0x811c9dc5;
+  const value = String(text ?? 'qelvorn');
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
   }
   return hash >>> 0;
 }
 
-export function mulberry32(seed) {
-  let state = seed >>> 0;
+export function makeRng(seed) {
+  let state = hashSeed(seed) || 0x9e3779b9;
   return function nextRandom() {
     state = (state + 0x6d2b79f5) >>> 0;
-    let mixed = Math.imul(state ^ (state >>> 15), state | 1);
-    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
-    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-export function seededRng(seed) {
-  return mulberry32(hashSeed(seed));
+export function shuffle(rng, items) {
+  const deck = items.slice();
+  for (let i = deck.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rng() * (i + 1));
+    const held = deck[i];
+    deck[i] = deck[j];
+    deck[j] = held;
+  }
+  return deck;
 }
 
-export function shuffle(items, random) {
-  const copy = [...items];
-  for (let i = copy.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
-  }
-  return copy;
+export function pick(rng, items) {
+  return items[Math.floor(rng() * items.length)];
 }

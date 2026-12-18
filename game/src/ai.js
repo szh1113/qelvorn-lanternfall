@@ -1,107 +1,82 @@
-// Scores each legal Warden placement and explains the most likely opening.
-// The controller takes the top choice and asks again after every card resolves.
-import { LANES } from './data.js';
-import {
-  affinityBonus, designOf, effectivePower, firstStriker, frontDefender,
-  HAND_LIMIT, LANE_LIMIT, roundLight, strongestEnemy,
-} from './engine.js';
+// ai.js — the Dusk Warden's brain. It scores every affordable play by
+// lane pressure, defence and combo value, then commits greedily.
+// The same scoring produces the telegraphed intent the player reads
+// before their turn, so the Warden can be countered, not just endured.
 
-function lanePower(side, lane) {
-  return side.lanes[lane].reduce(function sumPower(total, unit) {
-    return total + effectivePower(unit, lane);
-  }, 0);
+import { LANES } from './data.js';
+import { LANE_LIMIT, affinityBonus, effectivePower, lightForRound } from './engine.js';
+
+function lanePower(units, lane) {
+  return units.reduce((sum, unit) => sum + effectivePower(unit, lane), 0);
 }
 
-function scorePlacement(game, card, lane, light, previousPlays) {
-  const design = designOf(card);
-  const keeper = game.keeper;
+function scorePlacement(game, card, lane, light, planned) {
   const warden = game.warden;
-  const foes = keeper.lanes[lane];
-  const allies = warden.lanes[lane];
-  const defender = frontDefender(foes);
-  const shield = frontDefender(allies);
-  const enemyAttack = lanePower(keeper, lane);
-  const friendlyAttack = lanePower(warden, lane);
-  const wardenFirst = firstStriker(game.round) === 'warden';
-  const power = design.power + affinityBonus(card, lane)
-    + (previousPlays && design.ability === 'Kindled' ? 2 : 0);
-  const blockNeed = Math.max(0, enemyAttack - (shield?.health ?? 0));
-  const openDamage = !foes.length ? power : 0;
-  let score = power * 1.13 + design.health * .63 - design.cost * .72;
-  score += affinityBonus(card, lane) * .7;
-  score += Math.min(blockNeed, design.health) * (warden.life <= 9 ? 1.5 : .84);
-  score += openDamage * (keeper.life <= 8 ? 1.7 : .5);
-  score -= allies.length * .55;
-  if (!allies.length && foes.length) score += 1.35;
-  if (defender && friendlyAttack < defender.health && friendlyAttack + power >= defender.health) {
-    score += wardenFirst ? 1.8 : .9;
-  }
-  switch (design.ability) {
-    case 'Guard':
-      score += foes.length ? .5 + Math.min(blockNeed, design.health) * .42 : .08;
-      break;
-    case 'Surge':
-      if (!defender) score += power * .64 + (power >= keeper.life ? 100 : 0);
-      else score += Math.min(power, defender.health) * .48 + (power >= defender.health ? 2 : 0);
-      break;
-    case 'Pierce':
-      if (defender) score += Math.max(0, power - defender.health) * .6;
-      break;
-    case 'Mend':
-      score += warden.life < 9 ? 2.9 : 1.03;
-      break;
-    case 'Hex':
-      score += Math.min(2, strongestEnemy(game, 'warden')?.power ?? 0) * 1.03;
-      break;
-    case 'Echo':
-      score += warden.hand.length < 4 ? 2.3 : 1.25;
-      break;
-  }
-  const count = previousPlays ? warden.suitPlays[design.suit] ?? 0 : 0;
-  if (count === 1) {
-    if (design.suit === 'ember' && keeper.life <= 1) score += 100;
-    else score += design.suit === 'thorn' && warden.life <= 9 ? 3 : 1.5;
-  }
-  if (count === 0 && warden.hand.some(function hasCombo(other) {
-    return other.uid !== card.uid && designOf(other).suit === design.suit
-      && designOf(other).cost <= light - design.cost;
-  })) score += .7;
-  if (warden.hand.length >= HAND_LIMIT) score += .4;
+  const keeper = game.keeper;
+  if (card.cost > light) return -Infinity;
+  const mine = warden.lanes[lane].length + planned.filter((p) => p.lane === lane).length;
+  if (mine >= LANE_LIMIT) return -Infinity;
+  let score = card.power * 2 + card.health;
+  score += affinityBonus(card, lane) * 3;
+  const enemyPower = lanePower(keeper.lanes[lane], lane);
+  const myPower = lanePower(warden.lanes[lane], lane);
+  // Defend a lane the Keeper is winning; press a lane left open.
+  if (enemyPower > myPower) score += card.health * 1.6;
+  if (keeper.lanes[lane].length === 0) score += card.power * 1.4;
+  if (card.ability === 'Guard' && enemyPower >= 3) score += 5;
+  if (card.ability === 'Pierce' && keeper.lanes[lane].length > 0) score += 2.5;
+  if (card.ability === 'Surge') score += 2;
+  if (card.ability === 'Hex' && enemyPower >= 4) score += 3.5;
+  if (card.ability === 'Mend' && warden.life <= 14) score += 4;
+  if (card.ability === 'Echo') score += 2.2;
+  if (card.ability === 'Kindled' && planned.length > 0) score += 4;
+  // Resonance: a second card of a suit already played this turn.
+  const suitSeen = planned.some((p) => p.card.suit === card.suit)
+    || (warden.suitsPlayed[card.suit] || 0) > 0;
+  if (suitSeen && !warden.resonancesUsed[card.suit]) score += 3.2;
+  // Spend light efficiently, but keep a cheap card for resonance.
+  score -= Math.max(0, light - card.cost) * 0.12;
   return score;
 }
 
-export function choosePlays(game, forecast = false) {
-  if (game.result || (!forecast && game.phase !== 'warden')) return [];
-  const actor = game.warden;
-  const light = forecast ? roundLight(game.round) + actor.spark : actor.light;
-  const previousPlays = forecast ? 0 : actor.plays;
-  const candidates = [];
-  for (const card of actor.hand) {
-    if (designOf(card).cost > light) continue;
-    for (const [lane, units] of actor.lanes.entries()) {
-      if (units.length >= LANE_LIMIT) continue;
-      candidates.push({ uid: card.uid, lane, score: scorePlacement(game, card, lane, light, previousPlays) });
+// Returns the Warden's planned plays as [{uid, lane, card, score}]
+// without mutating the game; the UI plays them one by one.
+export function choosePlays(game, lightOverride) {
+  const planned = [];
+  let light = lightOverride ?? game.warden.light;
+  const hand = game.warden.hand.slice();
+  for (;;) {
+    let best = null;
+    for (const card of hand) {
+      for (let lane = 0; lane < 3; lane += 1) {
+        const score = scorePlacement(game, card, lane, light, planned);
+        if (score > 0 && (!best || score > best.score)) {
+          best = { uid: card.uid, lane, card, score };
+        }
+      }
     }
+    if (!best) break;
+    planned.push(best);
+    light -= best.card.cost;
+    const at = hand.findIndex((card) => card.uid === best.uid);
+    hand.splice(at, 1);
   }
-  return candidates.sort(function compareScores(a, b) { return b.score - a.score; });
+  return planned;
 }
 
+// One readable sentence about what the Warden most wants to do next,
+// computed from its actual hand and the board.
 export function intent(game) {
-  const best = choosePlays(game, true)[0];
-  if (!best) return 'Bank light and hold position';
-  const card = game.warden.hand.find(function findOpening(item) { return item.uid === best.uid; });
-  const { ability } = designOf(card);
-  const laneName = LANES[best.lane].name.replace(' Lane', ' lane');
-  if (ability === 'Guard') return `Guard the ${laneName}`;
-  if (ability === 'Mend' || ability === 'Echo') {
-    const alsoUsesSupply = game.warden.hand.some(function findCompanion(item) {
-      const expected = ability === 'Mend' ? 'Echo' : 'Mend';
-      return designOf(item).ability === expected
-        && designOf(item).cost + designOf(card).cost <= roundLight(game.round) + game.warden.spark;
-    });
-    if (alsoUsesSupply) return 'Mend and draw';
-    if (ability === 'Mend') return 'Mend under cover';
-    return 'Draw and reinforce';
-  }
-  return `Press the ${laneName}`;
+  if (game.intentOverride) return game.intentOverride;
+  const forecast = lightForRound(game.round) + game.warden.spark;
+  const planned = choosePlays(game, Math.max(game.warden.light, forecast));
+  if (planned.length === 0) return 'Hold the dark and bank Spark';
+  const first = planned[0];
+  const laneName = LANES[first.lane].name;
+  if (first.card.ability === 'Guard') return `Guard the ${laneName}`;
+  if (first.card.ability === 'Mend') return 'Mend its wounds';
+  if (first.card.ability === 'Hex') return 'Hex your strongest card';
+  if (game.keeper.lanes[first.lane].length === 0) return `Press the open ${laneName}`;
+  if (planned.length >= 3) return 'Flood the lanes with lanterns';
+  return `Contest the ${laneName}`;
 }
